@@ -415,11 +415,17 @@ final class NotesApp: NSObject, NSApplicationDelegate {
     private let integration = PDFExpertIntegration()
     private lazy var state = NotesState(integration: integration)
     private var window: NSWindow?
+    private lazy var summary = PageSummaryState(integration: integration)
+    private var summaryWindow: NSWindow?
+    private let summaryShortcut = PageSummaryShortcut()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menuBar = NSMenu()
         let root = NSMenuItem()
         let menu = NSMenu()
+        let summarize = NSMenuItem(title: "선택 페이지 요약", action: #selector(summarizeSelectedPage), keyEquivalent: "")
+        summarize.target = self
+        menu.addItem(summarize)
         menu.addItem(withTitle: "PDF Expert AI Notes 종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         root.submenu = menu
         menuBar.addItem(root)
@@ -433,6 +439,9 @@ final class NotesApp: NSObject, NSApplicationDelegate {
         menuBar.addItem(editItem)
         NSApp.mainMenu = menuBar
         integration.start()
+        summaryShortcut.start(isInPDFExpert: { [weak self] in self?.integration.isFrontmost == true },
+                              onPress: { [weak self] in self?.summarizeSelectedPage() },
+                              onFailure: { NSLog("%@", PageSummaryError.shortcutRegistration.localizedDescription) })
         state.capture()
         showWindow()
         NSRegisterServicesProvider(self, NSServiceProviderName("local.pdfexpert.ai-notes"))
@@ -440,6 +449,7 @@ final class NotesApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        summaryShortcut.stop()
         integration.stop()
     }
 
@@ -450,6 +460,24 @@ final class NotesApp: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showWindow()
         return true
+    }
+
+    @objc private func summarizeSelectedPage() {
+        summary.start(using: state.command)
+        if summaryWindow == nil {
+            let panel = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 555, height: 410),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered, defer: false
+            )
+            panel.title = "페이지 요약"
+            panel.isReleasedWhenClosed = false
+            panel.contentViewController = NSHostingController(rootView: PageSummaryView(summary: summary))
+            panel.center()
+            summaryWindow = panel
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        summaryWindow?.makeKeyAndOrderFront(nil)
     }
 
     @objc(askAboutSelection:userData:error:)
