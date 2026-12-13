@@ -55,6 +55,7 @@ struct PDFExpertContext {
 
 enum ReadingError: LocalizedError {
     case openPDF, lockedPDF, invalidPage, unreadablePage, wrongPage
+    case selectionNotFound, selectionRepeated
 
     var errorDescription: String? {
         switch self {
@@ -62,35 +63,58 @@ enum ReadingError: LocalizedError {
         case .lockedPDF: "잠긴 PDF예요. 앱에서 읽을 수 있는 사본을 골라 주세요."
         case .invalidPage: "PDF에 있는 페이지 번호를 입력해 주세요."
         case .unreadablePage: "이 페이지에 읽을 수 있는 텍스트가 없어요. PDF Expert에서 텍스트 인식을 실행하고 저장한 뒤 다시 시도해 주세요."
-        case .wrongPage: "이 페이지에서 선택한 문장을 찾지 못했어요. 페이지 번호와 문장을 확인해 주세요."
+        case .wrongPage: "이 페이지에서 선택한 문장을 찾지 못했어요. 다른 페이지를 찾으려면 페이지 번호를 비워 주세요."
+        case .selectionNotFound: "PDF에서 복사한 문장을 찾지 못했어요. 같은 PDF를 선택했는지 확인하거나 페이지 번호를 직접 입력해 주세요."
+        case .selectionRepeated: "같은 문장이 여러 페이지에 있어요. PDF Expert에 표시된 페이지 번호를 입력해 주세요."
         }
     }
 }
 
-struct Reading {
+struct Reading: Sendable {
     let selection: String
     let page: Int
     let pageText: String
     let question: String
 
-    init(file: URL, page: Int, selection: String, question: String) throws {
+    init(file: URL, page: Int?, selection: String, question: String) throws {
         guard let document = PDFDocument(url: file) else { throw ReadingError.openPDF }
         guard !document.isLocked else { throw ReadingError.lockedPDF }
-        guard page >= 1, page <= document.pageCount,
-              let pdfPage = document.page(at: page - 1) else { throw ReadingError.invalidPage }
-        guard let pageText = pdfPage.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !pageText.isEmpty else { throw ReadingError.unreadablePage }
 
         // 복사한 문장과 PDF에서 읽은 문장은 줄바꿈과 글자 조합이 다를 수 있다.
         func normalized(_ text: String) -> String {
             text.precomposedStringWithCompatibilityMapping
                 .filter { !$0.isWhitespace && $0 != "\u{00AD}" && $0 != "\u{200B}" }
         }
+
+        func textOnPage(_ page: Int) -> String? {
+            document.page(at: page - 1)?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
         let target = normalized(selection)
-        guard !target.isEmpty, normalized(pageText).contains(target) else { throw ReadingError.wrongPage }
+        if let page {
+            guard page >= 1, page <= document.pageCount else { throw ReadingError.invalidPage }
+            guard let text = textOnPage(page), !text.isEmpty else { throw ReadingError.unreadablePage }
+            guard !target.isEmpty, normalized(text).contains(target) else { throw ReadingError.wrongPage }
+            self.page = page
+            self.pageText = text
+        } else {
+            guard document.pageCount > 0 else { throw ReadingError.invalidPage }
+            guard !target.isEmpty else { throw ReadingError.selectionNotFound }
+            var match: (page: Int, text: String)?
+            var hasReadablePage = false
+            for number in 1...document.pageCount {
+                guard let text = autoreleasepool(invoking: { textOnPage(number) }), !text.isEmpty else { continue }
+                hasReadablePage = true
+                guard normalized(text).contains(target) else { continue }
+                guard match == nil else { throw ReadingError.selectionRepeated }
+                match = (number, text)
+            }
+            guard hasReadablePage else { throw ReadingError.unreadablePage }
+            guard let match else { throw ReadingError.selectionNotFound }
+            self.page = match.page
+            self.pageText = match.text
+        }
         self.selection = selection
-        self.page = page
-        self.pageText = pageText
         self.question = question
     }
 
@@ -143,25 +167,44 @@ final class NotesState: ObservableObject {
     @Published var working = false
     @Published var copied = false
     @Published var accessibilityEnabled = AXIsProcessTrusted()
+    var answerPage: Int? { reading?.page }
     private var reading: Reading?
 
     func capture(_ text: String? = nil) {
         guard !working else { return }
-        let context = PDFExpertContext.read()
         accessibilityEnabled = AXIsProcessTrusted()
-        file = context.file
-        page = context.page.map { String($0) } ?? ""
+        let context = PDFExpertContext.read()
+        if let file = context.file {
+            self.file = file
+            page = context.page.map { String($0) } ?? ""
+        } else if text != nil {
+            // 다른 문서에서 보낸 문장에 앞서 고른 파일을 사용하지 않는다.
+            file = nil
+            page = ""
+        }
         if let text {
             selection = text
             question = ""
         }
         clearAnswer()
-        status = file == nil || page.isEmpty ? "PDF와 페이지 번호를 확인해 주세요." : ""
+        if file == nil {
+            status = "파일 선택으로 PDF를 열어 주세요. 문장에서 페이지를 찾을 수 있어요."
+        }
+    }
+
+    func refreshAccessibility() {
+        let previouslyEnabled = accessibilityEnabled
+        accessibilityEnabled = AXIsProcessTrusted()
+        if accessibilityEnabled, !previouslyEnabled, file == nil { capture() }
     }
 
     func requestAccessibility() {
         let option = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        AXIsProcessTrustedWithOptions([option: true] as CFDictionary)
+        if AXIsProcessTrustedWithOptions([option: true] as CFDictionary) {
+            refreshAccessibility()
+        } else {
+            status = "설정에서 앱을 허용한 뒤 이 창으로 돌아오세요. 파일 선택은 바로 쓸 수 있어요."
+        }
     }
 
     func chooseFile() {
@@ -183,24 +226,31 @@ final class NotesState: ObservableObject {
     }
 
     var canAsk: Bool {
-        !working && file != nil && Int(page.trimmingCharacters(in: .whitespaces)) != nil
+        !working && file != nil
             && !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     func ask() async {
-        guard canAsk, let file, let page = Int(page.trimmingCharacters(in: .whitespaces)) else { return }
+        guard canAsk, let file else { return }
         clearAnswer()
+        let pageText = page.trimmingCharacters(in: .whitespaces)
+        let pageNumber = Int(pageText)
+        guard pageText.isEmpty || pageNumber != nil else {
+            status = ReadingError.invalidPage.localizedDescription
+            return
+        }
+        let selection = self.selection.trimmingCharacters(in: .whitespacesAndNewlines)
+        let question = self.question.trimmingCharacters(in: .whitespacesAndNewlines)
         working = true
         defer { working = false }
         do {
-            let input = try Reading(
-                file: file, page: page,
-                selection: selection.trimmingCharacters(in: .whitespacesAndNewlines),
-                question: question.trimmingCharacters(in: .whitespacesAndNewlines)
-            )
-            answer = try await input.answer(using: command)
+            let input = try await Task.detached(priority: .userInitiated) {
+                try Reading(file: file, page: pageNumber, selection: selection, question: question)
+            }.value
+            let result = try await input.answer(using: command)
             reading = input
+            answer = result
         } catch {
             status = error.localizedDescription
         }
@@ -242,16 +292,18 @@ struct NotesView: View {
                     .lineLimit(1)
                     .font(.headline)
                 Spacer()
-                Button("PDF Expert에서 읽기") { state.capture() }
+                if state.accessibilityEnabled {
+                    Button("PDF Expert에서 읽기") { state.capture() }
+                }
                 Button("파일 선택") { state.chooseFile() }
             }
             .disabled(state.working)
             HStack {
-                TextField("PDF 페이지 번호", text: $state.page)
-                    .frame(width: 125)
-                if !state.accessibilityEnabled {
-                    Button("PDF·페이지 자동 감지 권한") { state.requestAccessibility() }
-                }
+                TextField("페이지 번호 (선택)", text: $state.page)
+                    .frame(width: 140)
+                Text("비워 두면 복사한 문장으로 페이지를 찾습니다.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
             .disabled(state.working)
             VStack(alignment: .leading, spacing: 6) {
@@ -285,7 +337,8 @@ struct NotesView: View {
             }
             .disabled(state.working)
             if !state.answer.isEmpty {
-                Text("답변").font(.headline)
+                Text(state.answerPage.map { "답변 · PDF \($0)페이지" } ?? "답변")
+                    .font(.headline)
                 editor($state.answer, minimumHeight: 140, label: "답변")
                 Button("Note에 붙여넣을 메모 복사") { state.copyNote() }
                     .disabled(state.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -296,6 +349,10 @@ struct NotesView: View {
             }
             if !state.status.isEmpty {
                 Text(state.status).foregroundStyle(.secondary)
+            }
+            if !state.accessibilityEnabled {
+                Button("열린 PDF 자동 가져오기 설정") { state.requestAccessibility() }
+                    .disabled(state.working)
             }
         }
     }
@@ -336,6 +393,10 @@ final class NotesApp: NSObject, NSApplicationDelegate {
         showWindow()
         NSRegisterServicesProvider(self, NSServiceProviderName("local.pdfexpert.ai-notes"))
         NSUpdateDynamicServices()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        state.refreshAccessibility()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -379,13 +440,13 @@ final class NotesApp: NSObject, NSApplicationDelegate {
         let arguments = Array(CommandLine.arguments.dropFirst())
         if arguments.first == "--check" {
             guard arguments.count == 6, let command = AICommand(rawValue: arguments[1]),
-                  let page = Int(arguments[3]) else {
-                print("사용법: --check <claude|codex> <PDF> <페이지> <선택 문장> <질문>")
+                  arguments[3] == "auto" || Int(arguments[3]) != nil else {
+                print("사용법: --check <claude|codex> <PDF> <페이지|auto> <선택 문장> <질문>")
                 exit(2)
             }
             do {
                 let input = try Reading(
-                    file: URL(fileURLWithPath: arguments[2]), page: page,
+                    file: URL(fileURLWithPath: arguments[2]), page: Int(arguments[3]),
                     selection: arguments[4], question: arguments[5]
                 )
                 let answer = try await input.answer(using: command)
