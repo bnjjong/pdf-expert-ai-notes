@@ -6,13 +6,13 @@
     <key>CFBundleExecutable</key><string>PDFExpertAINotes</string>
     <key>CFBundleName</key><string>PDF Expert AI Notes</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleVersion</key><string>3</string>
-    <key>CFBundleShortVersionString</key><string>0.2.1</string>
+    <key>CFBundleVersion</key><string>4</string>
+    <key>CFBundleShortVersionString</key><string>0.3</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSServices</key>
     <array>
         <dict>
-            <key>NSMenuItem</key><dict><key>default</key><string>PDF 문장을 AI에 질문</string></dict>
+            <key>NSMenuItem</key><dict><key>default</key><string>AI한테 묻기</string></dict>
             <key>NSMessage</key><string>askAboutSelection</string>
             <key>NSPortName</key><string>local.pdfexpert.ai-notes</string>
             <key>NSRequiredContext</key>
