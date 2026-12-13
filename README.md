@@ -27,5 +27,5 @@ open "PDF Expert AI Notes.app"
 - **Services**에 항목이 없다면 macOS의 **키보드 → 키보드 단축키 → 서비스**에서 **AI한테 묻기**를 확인하세요. [Apple의 서비스 설정 안내](https://support.apple.com/en-ge/guide/mac-help/mchlp1012/mac)
 - 빌드 교체 뒤 권한 창이 반복되면 macOS 손쉬운 사용 설정에서 이전 앱 항목을 제거하고 현재 앱을 다시 추가할 수 있습니다.
 - 질문 중 PDF Expert에서 다른 문서를 열거나 문장 선택을 바꾸면 원래 선택을 확인한 뒤에만 자동 저장합니다. 이 경우 **메모 복사**로 답변을 복사해 원래 문장의 `Note`에 직접 붙여넣을 수 있습니다.
-- 손쉬운 사용 권한 없이 질문하려면 PDF Expert에서 문장을 ⌘C로 복사하고, 이 앱의 **파일 선택**과 **복사한 문장 붙여넣기**를 사용합니다. 페이지 번호를 비워 두면 앱이 문장을 찾아 페이지를 정합니다.
+- 우클릭 서비스로 문장이 들어왔는데 PDF가 비어 있으면 **AI에 질문**을 누른 뒤 같은 PDF를 고르세요. 앱이 선택한 문장을 검색해 페이지를 찾습니다. 문장을 ⌘C로 복사해 **복사한 문장 붙여넣기**로 가져오는 방법도 있습니다.
 - 스캔 PDF에서 본문을 읽을 수 없다면 PDF Expert에서 텍스트 인식을 실행하고 저장한 뒤 다시 질문합니다. [Readdle의 텍스트 인식 안내](https://support.readdle.com/pdfexpert/en_US/scan-ocr/convert-scanned-documents-into-text-ocr)

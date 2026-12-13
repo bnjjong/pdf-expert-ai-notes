@@ -155,20 +155,20 @@ final class NotesState: ObservableObject {
         }
         clearAnswer()
         if let text, let context {
-            mapSelectedPage(text, in: context)
+            mapSelectedPage(text, in: context.file, preferredPage: context.page)
         } else if file == nil {
             status = "파일 선택으로 PDF를 열어 주세요. 문장에서 페이지를 찾을 수 있어요."
         }
     }
 
-    private func mapSelectedPage(_ text: String, in context: PDFExpertIntegration.Context) {
+    private func mapSelectedPage(_ text: String, in fileURL: URL, preferredPage: Int? = nil) {
         let displayedPage = page
         pageMapping = Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
-                try? Reading(file: context.file, page: context.page, selection: text, question: "",
+                try? Reading(file: fileURL, page: preferredPage, selection: text, question: "",
                              allowPageSearch: true)
             }.value
-            guard !Task.isCancelled, let self, !working, file == context.file,
+            guard !Task.isCancelled, let self, !working, file == fileURL,
                   selection == text, page == displayedPage, let result else { return }
             sourcePage = result.page
             page = String(result.page)
@@ -178,7 +178,13 @@ final class NotesState: ObservableObject {
     func refreshAccessibility() {
         let previouslyEnabled = accessibilityEnabled
         accessibilityEnabled = AXIsProcessTrusted()
-        if accessibilityEnabled, !previouslyEnabled, file == nil { capture() }
+        if accessibilityEnabled, !previouslyEnabled, file == nil {
+            capture()
+            if let file, !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                mapSelectedPage(selection, in: file, preferredPage: Int(page))
+                status = "자동으로 노트를 저장하려면 PDF Expert에서 문장을 다시 우클릭해 보내 주세요."
+            }
+        }
     }
 
     func requestAccessibility() {
@@ -194,12 +200,17 @@ final class NotesState: ObservableObject {
         let dialog = NSOpenPanel()
         dialog.allowedContentTypes = [.pdf]
         dialog.canChooseDirectories = false
+        dialog.message = "PDF Expert에서 문장을 선택한 PDF 파일을 골라 주세요."
         if dialog.runModal() == .OK, let url = dialog.url, url != file {
+            pageMapping?.cancel()
             file = url
             page = ""
             sourcePage = nil
             noteTarget = nil
             clearAnswer()
+            if !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                mapSelectedPage(selection, in: url)
+            }
         }
     }
 
@@ -212,13 +223,15 @@ final class NotesState: ObservableObject {
     }
 
     var canAsk: Bool {
-        !working && file != nil
+        !working
             && !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     func ask() async {
-        guard canAsk, let file else { return }
+        guard canAsk else { return }
+        if file == nil { chooseFile() }
+        guard let file else { return }
         clearAnswer()
         let pageText = page.trimmingCharacters(in: .whitespaces)
         let pageNumber = Int(pageText)
@@ -315,6 +328,13 @@ struct NotesView: View {
                 Button("파일 선택") { state.chooseFile() }
             }
             .disabled(state.working)
+            if state.file == nil, !state.selection.isEmpty {
+                Text(state.accessibilityEnabled
+                     ? "열린 PDF를 가져오지 못했어요. 질문을 누르면 파일을 선택할 수 있어요."
+                     : "페이지 자동 연결에는 손쉬운 사용 권한이 필요해요. 질문을 누르면 파일을 선택할 수 있어요.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
             HStack {
                 TextField("페이지 번호 (선택)", text: $state.page)
                     .frame(width: 140)
