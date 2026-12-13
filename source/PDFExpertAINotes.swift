@@ -3,56 +3,6 @@ import ApplicationServices
 import PDFKit
 import SwiftUI
 
-struct PDFExpertContext {
-    let file: URL?
-    let page: Int?
-
-    @MainActor
-    static func read() -> Self {
-        guard AXIsProcessTrusted(),
-              let app = NSRunningApplication.runningApplications(
-                withBundleIdentifier: "com.readdle.PDFExpert-Mac"
-              ).first,
-              let window = element(attribute(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute))
-        else { return Self(file: nil, page: nil) }
-
-        var file: URL?
-        var page: Int?
-        var views = [(window, 0)]
-        while let (view, depth) = views.popLast() {
-            let identifier = attribute(view, kAXIdentifierAttribute) as? String ?? ""
-            let prefix = "PDFDocumentView "
-            if identifier.hasPrefix(prefix) {
-                let path = String(identifier.dropFirst(prefix.count))
-                if path.hasPrefix("/") {
-                    file = URL(fileURLWithPath: path)
-                }
-            }
-            if identifier == "page-number-indicator-total-pages",
-               let value = attribute(view, kAXValueAttribute) as? String,
-               let number = value.split(whereSeparator: { !$0.isNumber }).first {
-                page = Int(number)
-            }
-            if file != nil, page != nil { break }
-            if depth < 7 {
-                let children = attribute(view, kAXChildrenAttribute) as? [AXUIElement] ?? []
-                views.append(contentsOf: children.reversed().map { ($0, depth + 1) })
-            }
-        }
-        return Self(file: file, page: page)
-    }
-
-    private static func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
-        var value: CFTypeRef?
-        return AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success ? value : nil
-    }
-
-    private static func element(_ value: CFTypeRef?) -> AXUIElement? {
-        guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        return unsafeDowncast(value, to: AXUIElement.self)
-    }
-}
-
 enum ReadingError: LocalizedError {
     case openPDF, lockedPDF, invalidPage, unreadablePage, wrongPage
     case selectionNotFound, selectionRepeated
@@ -76,7 +26,7 @@ struct Reading: Sendable {
     let pageText: String
     let question: String
 
-    init(file: URL, page: Int?, selection: String, question: String) throws {
+    init(file: URL, page: Int?, selection: String, question: String, allowPageSearch: Bool = false) throws {
         guard let document = PDFDocument(url: file) else { throw ReadingError.openPDF }
         guard !document.isLocked else { throw ReadingError.lockedPDF }
 
@@ -91,13 +41,16 @@ struct Reading: Sendable {
         }
 
         let target = normalized(selection)
-        if let page {
-            guard page >= 1, page <= document.pageCount else { throw ReadingError.invalidPage }
-            guard let text = textOnPage(page), !text.isEmpty else { throw ReadingError.unreadablePage }
-            guard !target.isEmpty, normalized(text).contains(target) else { throw ReadingError.wrongPage }
+        if let page, page >= 1, page <= document.pageCount,
+           let text = textOnPage(page), !target.isEmpty, normalized(text).contains(target) {
             self.page = page
             self.pageText = text
         } else {
+            if let page, !allowPageSearch {
+                guard page >= 1, page <= document.pageCount else { throw ReadingError.invalidPage }
+                guard let text = textOnPage(page), !text.isEmpty else { throw ReadingError.unreadablePage }
+                throw ReadingError.wrongPage
+            }
             guard document.pageCount > 0 else { throw ReadingError.invalidPage }
             guard !target.isEmpty else { throw ReadingError.selectionNotFound }
             var match: (page: Int, text: String)?
@@ -166,36 +119,72 @@ final class NotesState: ObservableObject {
     }
     @Published var working = false
     @Published var copied = false
+    @Published var saved = false
+    private let integration: PDFExpertIntegration
+    private var noteTarget: PDFExpertIntegration.NoteTarget?
+    private var sourcePage: Int?
+    private var pageMapping: Task<Void, Never>?
     @Published var accessibilityEnabled = AXIsProcessTrusted()
     var answerPage: Int? { reading?.page }
     private var reading: Reading?
 
+    init(integration: PDFExpertIntegration) {
+        self.integration = integration
+    }
+
     func capture(_ text: String? = nil) {
         guard !working else { return }
+        pageMapping?.cancel()
         accessibilityEnabled = AXIsProcessTrusted()
-        let context = PDFExpertContext.read()
-        if let file = context.file {
-            self.file = file
-            page = context.page.map { String($0) } ?? ""
+        let context = integration.context()
+        if let context {
+            file = context.file
+            page = context.page.map(String.init) ?? ""
         } else if text != nil {
-            // 다른 문서에서 보낸 문장에 앞서 고른 파일을 사용하지 않는다.
             file = nil
             page = ""
         }
         if let text {
             selection = text
             question = ""
+            sourcePage = context?.page
+            noteTarget = integration.takeNoteTarget(for: context)
+        } else {
+            sourcePage = nil
+            noteTarget = nil
         }
         clearAnswer()
-        if file == nil {
+        if let text, let context {
+            mapSelectedPage(text, in: context.file, preferredPage: context.page)
+        } else if file == nil {
             status = "파일 선택으로 PDF를 열어 주세요. 문장에서 페이지를 찾을 수 있어요."
+        }
+    }
+
+    private func mapSelectedPage(_ text: String, in fileURL: URL, preferredPage: Int? = nil) {
+        let displayedPage = page
+        pageMapping = Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                try? Reading(file: fileURL, page: preferredPage, selection: text, question: "",
+                             allowPageSearch: true)
+            }.value
+            guard !Task.isCancelled, let self, !working, file == fileURL,
+                  selection == text, page == displayedPage, let result else { return }
+            sourcePage = result.page
+            page = String(result.page)
         }
     }
 
     func refreshAccessibility() {
         let previouslyEnabled = accessibilityEnabled
         accessibilityEnabled = AXIsProcessTrusted()
-        if accessibilityEnabled, !previouslyEnabled, file == nil { capture() }
+        if accessibilityEnabled, !previouslyEnabled, file == nil {
+            capture()
+            if let file, !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                mapSelectedPage(selection, in: file, preferredPage: Int(page))
+                status = "자동으로 노트를 저장하려면 PDF Expert에서 문장을 다시 우클릭해 보내 주세요."
+            }
+        }
     }
 
     func requestAccessibility() {
@@ -211,10 +200,17 @@ final class NotesState: ObservableObject {
         let dialog = NSOpenPanel()
         dialog.allowedContentTypes = [.pdf]
         dialog.canChooseDirectories = false
+        dialog.message = "PDF Expert에서 문장을 선택한 PDF 파일을 골라 주세요."
         if dialog.runModal() == .OK, let url = dialog.url, url != file {
+            pageMapping?.cancel()
             file = url
             page = ""
+            sourcePage = nil
+            noteTarget = nil
             clearAnswer()
+            if !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                mapSelectedPage(selection, in: url)
+            }
         }
     }
 
@@ -222,17 +218,20 @@ final class NotesState: ObservableObject {
         reading = nil
         answer = ""
         copied = false
+        saved = false
         status = ""
     }
 
     var canAsk: Bool {
-        !working && file != nil
+        !working
             && !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     func ask() async {
-        guard canAsk, let file else { return }
+        guard canAsk else { return }
+        if file == nil { chooseFile() }
+        guard let file else { return }
         clearAnswer()
         let pageText = page.trimmingCharacters(in: .whitespaces)
         let pageNumber = Int(pageText)
@@ -242,17 +241,45 @@ final class NotesState: ObservableObject {
         }
         let selection = self.selection.trimmingCharacters(in: .whitespacesAndNewlines)
         let question = self.question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowPageSearch = pageNumber != nil && pageNumber == sourcePage
         working = true
         defer { working = false }
         do {
             let input = try await Task.detached(priority: .userInitiated) {
-                try Reading(file: file, page: pageNumber, selection: selection, question: question)
+                try Reading(file: file, page: pageNumber, selection: selection, question: question,
+                            allowPageSearch: allowPageSearch)
             }.value
             let result = try await input.answer(using: command)
             reading = input
             answer = result
         } catch {
             status = error.localizedDescription
+        }
+    }
+
+    func saveNote() async {
+        guard !working, !saved, let reading,
+              !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard AXIsProcessTrusted() else {
+            status = PDFExpertIntegration.NoteError.permission.localizedDescription
+            return
+        }
+        guard let noteTarget else {
+            status = PDFExpertIntegration.NoteError.targetMissing.localizedDescription
+            return
+        }
+
+        status = ""
+        working = true
+        defer { working = false }
+        do {
+            try await integration.saveNote(reading.note(answer: answer), selection: reading.selection,
+                                           page: reading.page, target: noteTarget)
+            saved = true
+            status = "PDF Expert의 \(reading.page)페이지에 노트를 저장했어요."
+        } catch {
+            status = error.localizedDescription
+            NSApp.activate(ignoringOtherApps: true)
         }
     }
 
@@ -282,7 +309,10 @@ struct NotesView: View {
         .onChange(of: state.selection) { _, _ in state.clearAnswer() }
         .onChange(of: state.question) { _, _ in state.clearAnswer() }
         .onChange(of: state.command) { _, _ in state.clearAnswer() }
-        .onChange(of: state.answer) { _, _ in state.copied = false }
+        .onChange(of: state.answer) { _, _ in
+            state.copied = false
+            state.saved = false
+        }
     }
 
     private var fields: some View {
@@ -298,6 +328,13 @@ struct NotesView: View {
                 Button("파일 선택") { state.chooseFile() }
             }
             .disabled(state.working)
+            if state.file == nil, !state.selection.isEmpty {
+                Text(state.accessibilityEnabled
+                     ? "열린 PDF를 가져오지 못했어요. 질문을 누르면 파일을 선택할 수 있어요."
+                     : "페이지 자동 연결에는 손쉬운 사용 권한이 필요해요. 질문을 누르면 파일을 선택할 수 있어요.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
             HStack {
                 TextField("페이지 번호 (선택)", text: $state.page)
                     .frame(width: 140)
@@ -340,8 +377,13 @@ struct NotesView: View {
                 Text(state.answerPage.map { "답변 · PDF \($0)페이지" } ?? "답변")
                     .font(.headline)
                 editor($state.answer, minimumHeight: 140, label: "답변")
-                Button("Note에 붙여넣을 메모 복사") { state.copyNote() }
-                    .disabled(state.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(state.working)
+                HStack {
+                    Button("노트로 저장") { Task { await state.saveNote() } }
+                        .disabled(state.saved)
+                    Button("메모 복사") { state.copyNote() }
+                }
+                .disabled(state.working || state.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 if state.copied {
                     Text("PDF Expert에서 원래 문장을 우클릭하고 Note를 연 뒤 ⌘V를 누르세요.")
                         .foregroundStyle(.secondary)
@@ -351,7 +393,7 @@ struct NotesView: View {
                 Text(state.status).foregroundStyle(.secondary)
             }
             if !state.accessibilityEnabled {
-                Button("열린 PDF 자동 가져오기 설정") { state.requestAccessibility() }
+                Button("PDF Expert 연동 설정") { state.requestAccessibility() }
                     .disabled(state.working)
             }
         }
@@ -370,7 +412,8 @@ struct NotesView: View {
 @MainActor
 @main
 final class NotesApp: NSObject, NSApplicationDelegate {
-    private let state = NotesState()
+    private let integration = PDFExpertIntegration()
+    private lazy var state = NotesState(integration: integration)
     private var window: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -389,10 +432,15 @@ final class NotesApp: NSObject, NSApplicationDelegate {
         editItem.submenu = edit
         menuBar.addItem(editItem)
         NSApp.mainMenu = menuBar
+        integration.start()
         state.capture()
         showWindow()
         NSRegisterServicesProvider(self, NSServiceProviderName("local.pdfexpert.ai-notes"))
         NSUpdateDynamicServices()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        integration.stop()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -458,8 +506,8 @@ final class NotesApp: NSObject, NSApplicationDelegate {
             return
         }
         if arguments == ["--check-context"] {
-            let context = PDFExpertContext.read()
-            print(context.file?.lastPathComponent ?? "nil", context.page.map(String.init) ?? "nil")
+            let context = PDFExpertIntegration().context()
+            print(context?.file.lastPathComponent ?? "nil", context?.page.map(String.init) ?? "nil")
             return
         }
         let app = NSApplication.shared
