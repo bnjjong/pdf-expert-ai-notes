@@ -59,32 +59,40 @@ final class PDFExpertIntegration {
         NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.bundleID
     }
 
-    func selectedPage() throws -> PageSummarySource {
+    func selectedPages() async throws -> PageSummarySource {
         guard AXIsProcessTrusted() else { throw PageSummaryError.permission }
-        guard let app = runningApp, let current = view(for: app) else { throw PageSummaryError.openPage }
-        guard let sidebar = find(in: current.window, id: "documentSummaryView") else {
-            throw PageSummaryError.selectOneThumbnail
+        guard let app = runningApp, let original = view(for: app)?.context else { throw PageSummaryError.openPage }
+        if !isFrontmost { app.activate() }
+        guard await poll({ self.isFrontmost ? true : nil }) != nil,
+              view(for: app)?.context == original else { throw PageSummaryError.openPage }
+        guard let focus = focusedElement(app), ancestor(of: focus, matches: { candidate in
+            children(candidate).contains {
+                (attribute($0, kAXIdentifierAttribute) as? String)?.hasPrefix("Page (") == true
+            }
+        }) else { throw PageSummaryError.selectThumbnails }
+
+        let clipboard = NSPasteboard.general
+        guard let originalClipboard = clipboardItems(clipboard) else { throw PageSummaryError.copySelection }
+        let before = clipboard.changeCount
+        // 썸네일 복사는 화면 밖에 있는 선택 페이지도 하나의 PDF로 제공한다.
+        try key(8, flags: .maskCommand, app: app)
+        guard let copiedChange = await poll(attempts: 100, {
+            clipboard.changeCount == before ? nil : clipboard.changeCount
+        }) else { throw PageSummaryError.copySelection }
+
+        let pdf = clipboard.data(forType: .pdf)
+        if clipboard.changeCount == copiedChange {
+            clipboard.clearContents()
+            if !originalClipboard.isEmpty { clipboard.writeObjects(originalClipboard) }
         }
-        let selected = tree(sidebar, maxDepth: 7).compactMap { item -> (String, String)? in
-            guard attribute(item, kAXRoleAttribute) as? String == "AXCell",
-                  (attribute(item, kAXSelectedAttribute) as? NSNumber)?.boolValue == true,
-                  let id = attribute(item, kAXIdentifierAttribute) as? String, id.hasPrefix("Page ("),
-                  let label = attribute(item, kAXDescriptionAttribute) as? String else { return nil }
-            return (id, label)
-        }
-        guard selected.count == 1, let (thumbnailID, label) = selected.first else {
-            throw PageSummaryError.selectOneThumbnail
-        }
-        guard let pdf = PDFDocument(url: current.context.file), !pdf.isLocked else { throw PageSummaryError.openPage }
-        var result: Int?
-        for index in 0..<pdf.pageCount {
-            guard let page = pdf.page(at: index), (page.label ?? String(index + 1)) == label else { continue }
-            guard result == nil else { throw PageSummaryError.ambiguousLabel }
-            result = index + 1
-        }
-        guard let result else { throw PageSummaryError.openPage }
-        return PageSummarySource(file: current.context.file, page: result, label: label,
-                                 windowID: current.context.windowID, thumbnailID: thumbnailID)
+        guard let pdf, view(for: app)?.context == original else { throw PageSummaryError.copySelection }
+        return try await Task.detached(priority: .userInitiated) {
+            try PageSummarySource(file: original.file, windowID: original.windowID, copiedPDF: pdf)
+        }.value
+    }
+
+    private func focusedElement(_ app: NSRunningApplication) -> AXUIElement? {
+        element(attribute(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedUIElementAttribute))
     }
 
     func savePageNote(_ note: String, source: PageSummarySource) async throws {
@@ -96,20 +104,18 @@ final class PDFExpertIntegration {
         guard let original = view(for: app), matchesDocument(original) else {
             throw PageSummaryError.bringPageIntoView
         }
-        if await isSaved(note, file: source.file, page: source.page) { return }
+        guard await source.firstPageStillMatches() else { throw PageSummaryError.selectionChanged }
+        let page = source.firstPage.number
+        if await isSaved(note, file: source.file, page: page) { return }
 
         app.activate()
         AXUIElementPerformAction(original.window, kAXRaiseAction as CFString)
         guard await poll({ self.isFrontmost ? true : nil }) != nil,
               var current = view(for: app), matchesDocument(current) else { throw PageSummaryError.bringPageIntoView }
-        if current.context.page != source.page {
-            guard let thumbnail = find(in: current.window, id: source.thumbnailID),
-                  let bounds = frame(thumbnail), !bounds.isEmpty else { throw PageSummaryError.bringPageIntoView }
-            let point = CGPoint(x: bounds.midX, y: bounds.midY)
-            guard thumbnailAt(point, id: source.thumbnailID, app: app) else { throw PageSummaryError.bringPageIntoView }
-            try click(point, button: .left, events: [.leftMouseDown, .leftMouseUp], app: app)
+        if current.context.page != page {
+            try await goToPage(source.firstPage, window: current.window, app: app)
             guard let moved = await poll({ () -> View? in
-                guard let next = self.view(for: app), matchesDocument(next), next.context.page == source.page else {
+                guard let next = self.view(for: app), matchesDocument(next), next.context.page == page else {
                     return nil
                 }
                 return next
@@ -129,7 +135,7 @@ final class PDFExpertIntegration {
                 if let item = find(in: menu, id: Self.pageNoteMenuID),
                    view(window: current.window)?.context == current.context {
                     try clickMenuItem(item, app: app)
-                    try await fillAndConfirmNote(note, file: source.file, page: source.page, window: current.window, app: app)
+                    try await fillAndConfirmNote(note, file: source.file, page: page, window: current.window, app: app)
                     return
                 }
                 AXUIElementPerformAction(menu, "AXCancel" as CFString)
@@ -185,9 +191,41 @@ final class PDFExpertIntegration {
         return hit
     }
 
-    private func thumbnailAt(_ point: CGPoint, id: String, app: NSRunningApplication) -> Bool {
-        guard let hit = visibleElement(at: point, app: app) else { return false }
-        return ancestor(of: hit) { attribute($0, kAXIdentifierAttribute) as? String == id }
+    private func goToPage(_ page: PageSummarySource.Page, window: AXUIElement, app: NSRunningApplication) async throws {
+        if let indicator = find(in: window, id: "page-number-indicator-total-pages"),
+           let bounds = frame(indicator), !bounds.isEmpty {
+            let point = CGPoint(x: bounds.midX, y: bounds.midY)
+            if visibleElement(at: point, app: app) != nil {
+                try click(point, button: .left, events: [.leftMouseDown, .leftMouseUp], app: app)
+            } else {
+                try key(5, flags: [.maskAlternate, .maskCommand], app: app)
+            }
+        } else {
+            try key(5, flags: [.maskAlternate, .maskCommand], app: app)
+        }
+
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        guard let sheet = await poll({ () -> AXUIElement? in
+            guard let candidate = self.element(self.attribute(application, kAXFocusedWindowAttribute)),
+                  self.attribute(candidate, kAXRoleAttribute) as? String == kAXSheetRole else { return nil }
+            return candidate
+        }), let field = children(sheet).first(where: {
+            attribute($0, kAXRoleAttribute) as? String == kAXTextFieldRole
+        }), let go = element(attribute(sheet, kAXDefaultButtonAttribute))
+        else { throw PageSummaryError.bringPageIntoView }
+        let number = String(page.number)
+        guard AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, number as CFString) == .success,
+              let value = attribute(field, kAXValueAttribute) as? String,
+              value == number || value == page.label else {
+            try? key(53, app: app)
+            throw PageSummaryError.bringPageIntoView
+        }
+        if let bounds = frame(go), !bounds.isEmpty,
+           visibleElement(at: CGPoint(x: bounds.midX, y: bounds.midY), app: app) != nil {
+            try clickMenuItem(go, app: app)
+        } else {
+            try key(36, app: app)
+        }
     }
 
     private func ancestor(of element: AXUIElement, matches: (AXUIElement) -> Bool) -> Bool {
@@ -371,8 +409,8 @@ final class PDFExpertIntegration {
         }
     }
 
-    private func poll<T>(_ read: () -> T?) async -> T? {
-        for _ in 0..<25 {
+    private func poll<T>(attempts: Int = 25, _ read: () -> T?) async -> T? {
+        for _ in 0..<attempts {
             if let result = read() { return result }
             if Task.isCancelled { return nil }
             try? await Task.sleep(for: .milliseconds(45))

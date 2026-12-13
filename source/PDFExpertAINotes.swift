@@ -463,7 +463,10 @@ final class NotesApp: NSObject, NSApplicationDelegate {
     }
 
     @objc private func summarizeSelectedPage() {
-        summary.start(using: state.command)
+        summary.start(using: state.command) { [weak self] in self?.showSummaryWindow() }
+    }
+
+    private func showSummaryWindow() {
         if summaryWindow == nil {
             let panel = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 555, height: 410),
