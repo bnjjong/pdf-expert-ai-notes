@@ -23,6 +23,7 @@ final class PDFExpertIntegration {
     }
 
     private static let bundleID = "com.readdle.PDFExpert-Mac"
+    private static let pageNoteMenuID = "addNoteAtPointMenuItemAction"
     private static let noteMenuID = "highlightAndAddNoteToSelectedTextMenuItemAction"
     private static let copyMenuID = "copySelectedTextMenuItemAction"
     private var monitor: Any?
@@ -52,6 +53,151 @@ final class PDFExpertIntegration {
     func context() -> Context? {
         guard AXIsProcessTrusted(), let app = runningApp else { return nil }
         return view(for: app)?.context
+    }
+
+    var isFrontmost: Bool {
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.bundleID
+    }
+
+    func selectedPage() throws -> PageSummarySource {
+        guard AXIsProcessTrusted() else { throw PageSummaryError.permission }
+        guard let app = runningApp, let current = view(for: app) else { throw PageSummaryError.openPage }
+        guard let sidebar = find(in: current.window, id: "documentSummaryView") else {
+            throw PageSummaryError.selectOneThumbnail
+        }
+        let selected = tree(sidebar, maxDepth: 7).compactMap { item -> (String, String)? in
+            guard attribute(item, kAXRoleAttribute) as? String == "AXCell",
+                  (attribute(item, kAXSelectedAttribute) as? NSNumber)?.boolValue == true,
+                  let id = attribute(item, kAXIdentifierAttribute) as? String, id.hasPrefix("Page ("),
+                  let label = attribute(item, kAXDescriptionAttribute) as? String else { return nil }
+            return (id, label)
+        }
+        guard selected.count == 1, let (thumbnailID, label) = selected.first else {
+            throw PageSummaryError.selectOneThumbnail
+        }
+        guard let pdf = PDFDocument(url: current.context.file), !pdf.isLocked else { throw PageSummaryError.openPage }
+        var result: Int?
+        for index in 0..<pdf.pageCount {
+            guard let page = pdf.page(at: index), (page.label ?? String(index + 1)) == label else { continue }
+            guard result == nil else { throw PageSummaryError.ambiguousLabel }
+            result = index + 1
+        }
+        guard let result else { throw PageSummaryError.openPage }
+        return PageSummarySource(file: current.context.file, page: result, label: label,
+                                 windowID: current.context.windowID, thumbnailID: thumbnailID)
+    }
+
+    func savePageNote(_ note: String, source: PageSummarySource) async throws {
+        guard AXIsProcessTrusted() else { throw PageSummaryError.permission }
+        guard let app = runningApp else { throw PageSummaryError.bringPageIntoView }
+        func matchesDocument(_ view: View) -> Bool {
+            view.context.file == source.file && view.context.windowID == source.windowID
+        }
+        guard let original = view(for: app), matchesDocument(original) else {
+            throw PageSummaryError.bringPageIntoView
+        }
+        if await isSaved(note, file: source.file, page: source.page) { return }
+
+        app.activate()
+        AXUIElementPerformAction(original.window, kAXRaiseAction as CFString)
+        guard await poll({ self.isFrontmost ? true : nil }) != nil,
+              var current = view(for: app), matchesDocument(current) else { throw PageSummaryError.bringPageIntoView }
+        if current.context.page != source.page {
+            guard let thumbnail = find(in: current.window, id: source.thumbnailID),
+                  let bounds = frame(thumbnail), !bounds.isEmpty else { throw PageSummaryError.bringPageIntoView }
+            let point = CGPoint(x: bounds.midX, y: bounds.midY)
+            guard thumbnailAt(point, id: source.thumbnailID, app: app) else { throw PageSummaryError.bringPageIntoView }
+            try click(point, button: .left, events: [.leftMouseDown, .leftMouseUp], app: app)
+            guard let moved = await poll({ () -> View? in
+                guard let next = self.view(for: app), matchesDocument(next), next.context.page == source.page else {
+                    return nil
+                }
+                return next
+            }) else { throw PageSummaryError.bringPageIntoView }
+            current = moved
+        }
+        guard let points = await poll({ () -> [CGPoint]? in
+            let points = self.pageAnchors(in: current.window, app: app)
+            return points.isEmpty ? nil : points
+        }), view(for: app)?.context == current.context,
+            noteEditor(in: current.window) == nil else { throw PageSummaryError.bringPageIntoView }
+
+        for point in points {
+            guard view(for: app)?.context == current.context else { throw PageSummaryError.bringPageIntoView }
+            try rightClick(point, app: app)
+            if let menu = await poll({ self.contextMenu(in: current.window) }) {
+                if let item = find(in: menu, id: Self.pageNoteMenuID),
+                   view(window: current.window)?.context == current.context {
+                    try clickMenuItem(item, app: app)
+                    try await fillAndConfirmNote(note, file: source.file, page: source.page, window: current.window, app: app)
+                    return
+                }
+                AXUIElementPerformAction(menu, "AXCancel" as CFString)
+                if contextMenu(in: current.window) != nil { try key(53, app: app) }
+                guard await poll({ self.contextMenu(in: current.window) == nil ? true : nil }) != nil else {
+                    throw PageSummaryError.bringPageIntoView
+                }
+            }
+        }
+        throw PageSummaryError.bringPageIntoView
+    }
+
+    private func pageAnchors(in window: AXUIElement, app: NSRunningApplication) -> [CGPoint] {
+        guard let document = tree(window, maxDepth: 5).first(where: {
+            (attribute($0, kAXIdentifierAttribute) as? String)?.hasPrefix("PDFDocumentView ") == true
+        }), let scroll = documentScroll(document), let viewport = frame(scroll), !viewport.isEmpty else { return [] }
+
+        let center = CGPoint(x: viewport.midX, y: viewport.midY)
+        let pages = children(scroll).compactMap { item -> CGRect? in
+            guard attribute(item, kAXIdentifierAttribute) as? String == "pageImageView" else { return nil }
+            return frame(item)
+        }
+        let candidates = pages.filter { $0.contains(center) }
+        guard candidates.count == 1, let page = candidates.first else { return [] }
+        // 두 페이지를 좌우로 표시하면 현재 페이지의 좌표를 확정하기 어렵다.
+        guard !pages.contains(where: {
+            let overlap = $0.intersection(viewport)
+            return !$0.intersects(page) && !overlap.isEmpty && overlap.height > viewport.height / 2
+        }) else { return [] }
+        let visible = page.intersection(viewport)
+        guard visible.width > 170, visible.height > 140 else { return [] }
+        return [80.0, 175, 260].compactMap { offset in
+            guard offset < visible.width - 30 else { return nil }
+            let point = CGPoint(x: visible.maxX - offset, y: visible.minY + 72)
+            guard let hit = visibleElement(at: point, app: app),
+                  ancestor(of: hit, matches: {
+                      (attribute($0, kAXIdentifierAttribute) as? String)?.hasPrefix("PDFDocumentView ") == true
+                  }) else { return nil }
+            return point
+        }
+    }
+
+    private func contextMenu(in window: AXUIElement) -> AXUIElement? {
+        tree(window, maxDepth: 7).first { attribute($0, kAXRoleAttribute) as? String == kAXMenuRole }
+    }
+
+    private func visibleElement(at point: CGPoint, app: NSRunningApplication) -> AXUIElement? {
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
+              let hit else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(hit, &pid) == .success, pid == app.processIdentifier else { return nil }
+        return hit
+    }
+
+    private func thumbnailAt(_ point: CGPoint, id: String, app: NSRunningApplication) -> Bool {
+        guard let hit = visibleElement(at: point, app: app) else { return false }
+        return ancestor(of: hit) { attribute($0, kAXIdentifierAttribute) as? String == id }
+    }
+
+    private func ancestor(of element: AXUIElement, matches: (AXUIElement) -> Bool) -> Bool {
+        var next: AXUIElement? = element
+        for _ in 0..<8 {
+            guard let current = next else { return false }
+            if matches(current) { return true }
+            next = self.element(attribute(current, kAXParentAttribute))
+        }
+        return false
     }
 
     func takeNoteTarget(for context: Context?) -> NoteTarget? {
@@ -108,17 +254,22 @@ final class PDFExpertIntegration {
             throw NoteError.changed
         }
         try clickMenuItem(noteCommand, app: app)
-        guard let editor = await poll({ self.noteEditor(in: current.window) }),
+        try await fillAndConfirmNote(note, file: target.context.file, page: page, window: current.window, app: app)
+    }
+
+    private func fillAndConfirmNote(_ note: String, file: URL, page: Int, window: AXUIElement,
+                                    app: NSRunningApplication) async throws {
+        guard let editor = await poll({ self.noteEditor(in: window) }),
               AXUIElementSetAttributeValue(editor, kAXValueAttribute as CFString, note as CFString) == .success,
               attribute(editor, kAXValueAttribute) as? String == note else {
             throw NoteError.editor
         }
         try key(53, app: app)
-        guard await poll({ self.noteEditor(in: current.window) == nil ? true : nil }) != nil else { throw NoteError.editor }
+        guard await poll({ self.noteEditor(in: window) == nil ? true : nil }) != nil else { throw NoteError.editor }
         try key(1, flags: .maskCommand, app: app)
 
         for _ in 0..<12 {
-            if await isSaved(note, file: target.context.file, page: page) { return }
+            if await isSaved(note, file: file, page: page) { return }
             try await Task.sleep(for: .milliseconds(160))
         }
         throw NoteError.unconfirmed
@@ -148,9 +299,7 @@ final class PDFExpertIntegration {
                 if path.hasPrefix("/") {
                     file = URL(fileURLWithPath: path).standardizedFileURL
                 }
-                if let scroll = children(child).first(where: {
-                    attribute($0, kAXRoleAttribute) as? String == kAXScrollAreaRole
-                }) {
+                if let scroll = documentScroll(child) {
                     scrollPositions = children(scroll).compactMap {
                         guard attribute($0, kAXRoleAttribute) as? String == kAXScrollBarRole else { return nil }
                         return (attribute($0, kAXValueAttribute) as? NSNumber)?.doubleValue
@@ -167,6 +316,10 @@ final class PDFExpertIntegration {
         guard let file else { return nil }
         return View(context: Context(file: file, page: page, windowID: windowID, windowFrame: frame(window),
                                      scrollPositions: scrollPositions), window: window)
+    }
+
+    private func documentScroll(_ document: AXUIElement) -> AXUIElement? {
+        children(document).first { attribute($0, kAXRoleAttribute) as? String == kAXScrollAreaRole }
     }
 
     private func noteEditor(in window: AXUIElement) -> AXUIElement? {
