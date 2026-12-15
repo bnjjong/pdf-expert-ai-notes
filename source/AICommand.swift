@@ -40,13 +40,24 @@ enum AICommand: String, CaseIterable, Sendable {
         }
     }
 
-    func answer(to prompt: String) async throws -> String {
+    func modelCatalog() async throws -> AIModelCatalog {
         try await Task.detached(priority: .userInitiated) {
-            try run(prompt: prompt)
+            try withCLIProcess { process, _ in
+                try AIModelCatalog.load(for: self, process: process)
+            }
         }.value
     }
 
-    private func run(prompt: String) throws -> String {
+    func answer(to prompt: String, model: String?, effort: String?) async throws -> String {
+        try await Task.detached(priority: .userInitiated) {
+            try withCLIProcess { process, directory in
+                try run(prompt: prompt, model: model, effort: effort,
+                        process: process, directory: directory)
+            }
+        }.value
+    }
+
+    private func withCLIProcess<T>(_ run: (Process, URL) throws -> T) throws -> T {
         guard let executable else {
             throw AICommandError.notInstalled(name, rawValue)
         }
@@ -57,6 +68,24 @@ enum AICommand: String, CaseIterable, Sendable {
                                   attributes: [.posixPermissions: 0o700])
         defer { try? files.removeItem(at: directory) }
 
+        let process = Process()
+        process.executableURL = executable
+        process.currentDirectoryURL = directory
+        var environment = ProcessInfo.processInfo.environment
+        // Finder에서 실행한 경우에도 CLI가 같은 설치 경로의 Node를 찾을 수 있게 한다.
+        environment["PATH"] = ([executable.deletingLastPathComponent().path] + Self.executableDirectories)
+            .joined(separator: ":")
+        process.environment = environment
+        return try run(process, directory)
+    }
+
+    var claudeRestrictedArguments: [String] {
+        ["--safe-mode", "--print", "--no-session-persistence",
+         "--tools", "", "--strict-mcp-config", "--permission-mode", "dontAsk"]
+    }
+
+    private func run(prompt: String, model: String?, effort: String?, process: Process,
+                     directory: URL) throws -> String {
         let inputURL = directory.appendingPathComponent("question")
         let outputURL = directory.appendingPathComponent("output")
         let errorURL = directory.appendingPathComponent("error")
@@ -68,32 +97,32 @@ enum AICommand: String, CaseIterable, Sendable {
         let output = try FileHandle(forWritingTo: outputURL)
         let errors = try FileHandle(forWritingTo: errorURL)
 
-        let process = Process()
-        process.executableURL = executable
-        process.currentDirectoryURL = directory
-        var environment = ProcessInfo.processInfo.environment
-        // Finder에서 실행한 경우에도 CLI가 같은 설치 경로의 Node를 찾을 수 있게 한다.
-        environment["PATH"] = ([executable.deletingLastPathComponent().path] + Self.executableDirectories)
-            .joined(separator: ":")
-        process.environment = environment
         process.standardInput = input
         process.standardOutput = output
         process.standardError = errors
 
+        var arguments: [String]
         switch self {
         case .claude:
-            process.arguments = [
-                "--safe-mode", "--print", "--output-format", "json", "--no-session-persistence",
-                "--tools", "", "--strict-mcp-config", "--permission-mode", "dontAsk"
-            ]
+            arguments = claudeRestrictedArguments + ["--output-format", "json"]
+            if let effort {
+                process.environment?.removeValue(forKey: "CLAUDE_CODE_EFFORT_LEVEL")
+                arguments += ["--effort", effort]
+            }
         case .codex:
-            process.arguments = [
+            arguments = [
                 "-a", "never", "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
                 "--sandbox", "read-only", "--disable", "shell_tool", "--disable", "unified_exec",
                 "--disable", "hooks", "--disable", "plugins", "-c", "web_search=\"disabled\"",
-                "--color", "never", "--output-last-message", answerURL.path, "-"
+                "--color", "never", "--output-last-message", answerURL.path
             ]
+            if let effort, effort.range(of: "^[a-z][a-z0-9_-]*$", options: .regularExpression) != nil {
+                arguments += ["-c", "model_reasoning_effort=\"\(effort)\""]
+            }
         }
+        if let model { arguments += ["--model", model] }
+        if self == .codex { arguments.append("-") }
+        process.arguments = arguments
 
         let finished = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in finished.signal() }
